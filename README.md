@@ -1,8 +1,37 @@
-# WOC
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo.svg" width="360" alt="WOC, Wake On Call">
+  </picture>
+</p>
 
-**WOC (Wake On Call)** for Docker apps behind [Traefik](https://traefik.io/traefik/): an app that
-opts in is stopped after a quiet period and started again by the next request. A stopped
-container uses no memory and no CPU; its image stays on disk.
+<p align="center">
+  Keeps Docker apps behind Traefik stopped until a request arrives, then starts them for it.
+</p>
+
+<p align="center">
+  <a href="https://github.com/pablofdezr/woc/actions/workflows/ci.yml"><img src="https://github.com/pablofdezr/woc/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/pablofdezr/woc" alt="Go version"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/pablofdezr/woc" alt="License: MIT"></a>
+</p>
+
+```yaml
+services:
+  web:
+    networks: [traefik]
+    labels:
+      woc.enable: "true"
+      woc.host: app.example.com
+      woc.port: "3000"
+      woc.idle: 30m
+```
+
+Those labels, and no `traefik.*` ones, are all an app needs: after 30 minutes without requests
+WOC stops it, and the next request to `app.example.com` starts it again.
+
+WOC (Wake On Call) is for a single Docker host running several apps behind
+[Traefik](https://traefik.io/traefik/), most of them idle most of the time. A stopped container
+uses no memory and no CPU; its image stays on disk.
 
 ```
 browser ─▶ Traefik ─▶ woc :8080 ─▶ app container (started on demand)
@@ -10,14 +39,84 @@ browser ─▶ Traefik ─▶ woc :8080 ─▶ app container (started on demand)
               └── routers served by woc :8081/traefik (Traefik HTTP provider)
 ```
 
-The hard part is not stopping a container, it's what disappears with it: Traefik's Docker
-provider only sees running containers, so stopping an app also deletes its route and the next
-visitor gets an error. WOC keeps the route alive while the app sleeps, starts the app when a
-request arrives, and stops it again after `woc.idle` with no requests and none in flight.
+Stopping a container is easy; the problem is what disappears with it. Traefik's Docker provider
+only sees running containers, so stopping an app also deletes its route and the next visitor gets
+an error. WOC keeps the route alive while the app sleeps, starts the app when a request arrives,
+and stops it again after `woc.idle` with no requests and none in flight.
 
-It is one Go binary; its only dependency is [pgx](https://github.com/jackc/pgx), used just for
-the optional Postgres listener and SQL work probes. The story behind it:
+It is one Go binary. Its only dependency is [pgx](https://github.com/jackc/pgx), used just for the
+optional Postgres listener and SQL work probes. The story behind it:
 [Off Until Someone Asks](https://www.pablofr.com/blog/off-until-someone-asks).
+
+## Contents
+
+- [Run it](#run-it)
+- [Opt an app in](#opt-an-app-in)
+- [How a request is handled](#how-a-request-is-handled)
+- [Start order](#start-order)
+- [Databases and other TCP services](#databases-and-other-tcp-services)
+- [Holds for backups and other jobs](#holds-for-backups-and-other-jobs)
+- [Workers and other apps without HTTP](#workers-and-other-apps-without-http)
+- [Configuration](#configuration)
+- [The waiting page](#the-waiting-page)
+- [Operating it](#operating-it)
+- [When not to use it](#when-not-to-use-it)
+- [Related](#related)
+- [License](#license)
+
+## Run it
+
+[`examples/`](examples) has a complete setup to copy:
+
+- [`examples/docker-compose.yml`](examples/docker-compose.yml): WOC and two
+  [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) instances.
+- [`examples/traefik.yml`](examples/traefik.yml): the HTTP provider block for Traefik's static
+  configuration.
+- [`examples/app/docker-compose.yml`](examples/app/docker-compose.yml): an app that opts in.
+
+### Why two socket proxies
+
+WOC never mounts the Docker socket. It reads through one proxy (`CONTAINERS=1`, `POST=0`: list
+and inspect, no writes) and starts and stops through another (`CONTAINERS=0`, `POST=1`,
+`ALLOW_START=1`, `ALLOW_STOP=1`: only `POST /containers/<id>/start` and `/stop`). A single
+proxy can't express that, because `POST=1` with `CONTAINERS=1` also allows create, delete and
+exec.
+
+The read side is still sensitive: inspecting a container returns its environment, secrets
+included. Treat WOC like any other component that can see the Docker API.
+
+## Opt an app in
+
+Every label WOC reads. Leave out **all `traefik.*` labels**: WOC publishes the router itself.
+
+```yaml
+services:
+  web:
+    networks: [traefik]               # WOC reaches the app on this network
+    labels:
+      woc.enable: "true"
+      woc.host: app.example.com       # several, comma-separated
+      woc.port: "3000"                # port inside the container
+      woc.idle: 30m                   # optional, default WOC_DEFAULT_IDLE
+      woc.group: myapp                # optional: containers that wake and sleep together
+      woc.middlewares: auth@file      # optional: Traefik middlewares for the router
+      woc.start_timeout: 60s          # optional: how long a request waits for the wake
+      woc.ready: port                 # optional: port (default) | healthy | postgres
+      woc.quiet_paths: /robots.txt    # optional: paths that don't count as activity (default /robots.txt,/sitemap.xml; none = all count)
+      woc.busy_url: http://:4100/busy # optional: 200 = busy, don't stop it yet
+      woc.wake_every: 1h              # optional: wake it after this long asleep
+      woc.wake_on_notify: jobs        # optional: Postgres NOTIFY channel(s) that wake it
+      woc.wake_when: sql:SELECT count(*) FROM jobs  # optional: a work probe checked while it sleeps
+      woc.wake_check_every: 30s       # optional: how often the probe runs (default 30s, at least 5s)
+      woc.after: api                  # optional: start after these containers (compose depends_on is read on its own)
+```
+
+Containers without `woc.enable=true` are never touched. A group member without `woc.host`
+(an internal API, say) starts and stops with the group but receives no traffic from WOC.
+
+`woc.ready: port` treats the app as ready the moment its port accepts a connection (probed every
+25 ms). Use `woc.ready: healthy` for apps that open their port before they can really serve
+(migrations, cache warm-up): WOC then waits for the container's Docker healthcheck as well.
 
 ## How a request is handled
 
@@ -48,39 +147,6 @@ the optional Postgres listener and SQL work probes. The story behind it:
 Measured on a 4 vCPU Hetzner box with a small Node app: `docker start` takes about 230 ms and the
 app listens about 150 ms later, so a cold request costs roughly a quarter to half a second more
 than a warm one.
-
-## Opt an app in
-
-Labels on the container, and **no `traefik.*` labels** (WOC publishes the router):
-
-```yaml
-services:
-  web:
-    networks: [traefik]               # WOC reaches the app on this network
-    labels:
-      woc.enable: "true"
-      woc.host: app.example.com       # several, comma-separated
-      woc.port: "3000"                # port inside the container
-      woc.idle: 30m                   # optional, default WOC_DEFAULT_IDLE
-      woc.group: myapp                # optional: containers that wake and sleep together
-      woc.middlewares: auth@file      # optional: Traefik middlewares for the router
-      woc.start_timeout: 60s          # optional: how long a request waits for the wake
-      woc.ready: port                 # optional: port (default) | healthy | postgres
-      woc.quiet_paths: /robots.txt    # optional: paths that don't count as activity (default /robots.txt,/sitemap.xml; none = all count)
-      woc.busy_url: http://:4100/busy # optional: 200 = busy, don't stop it yet
-      woc.wake_every: 1h              # optional: wake it after this long asleep
-      woc.wake_on_notify: jobs        # optional: Postgres NOTIFY channel(s) that wake it
-      woc.wake_when: sql:SELECT count(*) FROM jobs  # optional: a work probe checked while it sleeps
-      woc.wake_check_every: 30s       # optional: how often the probe runs (default 30s, at least 5s)
-      woc.after: api                  # optional: start after these containers (compose depends_on is read on its own)
-```
-
-Containers without `woc.enable=true` are never touched. A group member without `woc.host`
-(an internal API, say) starts and stops with the group but receives no traffic from woc.
-
-`woc.ready: port` treats the app as ready the moment its port accepts a connection (probed every
-25 ms). Use `woc.ready: healthy` for apps that open their port before they can really serve
-(migrations, cache warm-up): WOC then waits for the container's Docker healthcheck as well.
 
 ## Start order
 
@@ -138,7 +204,7 @@ connections between the two.
 - **Not for everything:** a message broker that clients hold open permanently (NATS) or a cache
   every request touches (Redis) would never sleep, or would pay a start on every cold request.
 
-## Backups and other jobs: holds
+## Holds for backups and other jobs
 
 A backup that runs `docker exec db pgbackrest …` from cron fails if the database is asleep.
 A **hold** wakes a group and keeps it awake for a while, whatever the traffic:
@@ -159,7 +225,7 @@ Everything else WOC knows is either in Docker (which containers exist, which run
 or cheap to lose: after a restart, running groups get a full idle window from that moment and
 stopped ones wake on their next request.
 
-## Apps that don't receive HTTP
+## Workers and other apps without HTTP
 
 A queue worker never gets a request through WOC, so on its own WOC would put it to sleep and
 nothing would wake it, and it could stop it in the middle of a job. Five things cover that, and
@@ -226,27 +292,6 @@ connect to it and wake it, every 30 s, and it would never sleep. For a queue in 
 manages, use NOTIFY instead: the producer's `NOTIFY` is what wakes the worker, and listening
 costs nothing as long as `WOC_PG_URL` points at the database container itself rather than WOC's
 TCP port. The same goes for an HTTP probe aimed at an app WOC puts to sleep.
-
-## Run it
-
-[`examples/`](examples) has a complete setup:
-
-- [`examples/docker-compose.yml`](examples/docker-compose.yml): WOC and two
-  [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) instances.
-- [`examples/traefik.yml`](examples/traefik.yml): the HTTP provider block for Traefik's static
-  configuration.
-- [`examples/app/docker-compose.yml`](examples/app/docker-compose.yml): an app that opts in.
-
-### Why two socket proxies
-
-WOC never mounts the Docker socket. It reads through one proxy (`CONTAINERS=1`, `POST=0`: list
-and inspect, no writes) and starts and stops through another (`CONTAINERS=0`, `POST=1`,
-`ALLOW_START=1`, `ALLOW_STOP=1`: only `POST /containers/<id>/start` and `/stop`). A single
-proxy can't express that, because `POST=1` with `CONTAINERS=1` also allows create, delete and
-exec.
-
-The read side is still sensitive: inspecting a container returns its environment, secrets
-included. Treat WOC like any other component that can see the Docker API.
 
 ## Configuration
 
